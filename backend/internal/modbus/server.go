@@ -27,6 +27,12 @@ const (
 	excIllegalDataAddress = 0x02
 	excIllegalDataValue   = 0x03
 	excServerFailure      = 0x04
+
+	// Modbus has no authentication of its own, so the listener self-limits:
+	// idle connections are reaped and the total is capped so a flood of
+	// half-open sockets can't exhaust the process.
+	idleTimeout = 60 * time.Second
+	maxConns    = 16
 )
 
 // CommandSink receives validated decoded writes. The implementation
@@ -59,12 +65,22 @@ func (s *Server) ListenAndServe(addr string) error {
 		return err
 	}
 	log.Printf("modbus tcp listening on %s", addr)
+	sem := make(chan struct{}, maxConns)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return err
 		}
-		go s.handle(conn)
+		select {
+		case sem <- struct{}{}:
+			go func() {
+				defer func() { <-sem }()
+				s.handle(conn)
+			}()
+		default:
+			log.Printf("modbus: refusing %s — connection cap (%d) reached", conn.RemoteAddr(), maxConns)
+			conn.Close()
+		}
 	}
 }
 
@@ -72,6 +88,8 @@ func (s *Server) handle(conn net.Conn) {
 	defer conn.Close()
 	var mbap [7]byte
 	for {
+		// Reap a peer that opens a connection and then stalls.
+		_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
 		if _, err := io.ReadFull(conn, mbap[:]); err != nil {
 			return
 		}

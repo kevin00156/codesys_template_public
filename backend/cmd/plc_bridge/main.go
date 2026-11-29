@@ -196,7 +196,7 @@ func serveHTTP(addr, certFile, keyFile string, ws *wsserver.Server) error {
 	//	}
 	ws.AuthorizeWrite = authn.LoggedIn
 	requiredRole := func(r *http.Request) auth.Role { return auth.RoleNone }
-	handler := authn.Wrap(mux, requiredRole)
+	handler := securityHeaders(authn.Wrap(mux, requiredRole), certFile != "")
 
 	switch {
 	case usingDefault:
@@ -207,12 +207,41 @@ func serveHTTP(addr, certFile, keyFile string, ws *wsserver.Server) error {
 		log.Printf("auth disabled — all routes open")
 	}
 
+	// Explicit server with timeouts: ReadHeaderTimeout closes the Slowloris
+	// slow-header attack, IdleTimeout reaps idle keep-alives. ReadTimeout /
+	// WriteTimeout stay unset — they would cap the long-lived WebSocket.
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
 	if certFile != "" && keyFile != "" {
 		log.Printf("https listening on %s", addr)
-		return http.ListenAndServeTLS(addr, certFile, keyFile, handler)
+		return srv.ListenAndServeTLS(certFile, keyFile)
 	}
 	log.Printf("http listening on %s", addr)
-	return http.ListenAndServe(addr, handler)
+	return srv.ListenAndServe()
+}
+
+// securityHeaders adds conservative response headers for the embedded SPA:
+// same-origin scripts, no framing; style-src allows inline because Svelte
+// injects scoped styles. HSTS only under TLS — never advertise it over plaintext.
+func securityHeaders(next http.Handler, tls bool) http.Handler {
+	const csp = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; " +
+		"style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", csp)
+		if tls {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // fileExists reports whether a path exists (used for TLS cert auto-detection).

@@ -294,3 +294,31 @@ func TestSecureFlagFollowsTLS(t *testing.T) {
 		}
 	}
 }
+
+// TestLoginThrottle: after maxLoginFails wrong passwords from one IP the next
+// attempt is locked out with 429 — even a correct password — while other IPs
+// are unaffected.
+func TestLoginThrottle(t *testing.T) {
+	vh, _ := HashPassword("vendorpw")
+	a := New(vh, "", "", false)
+
+	post := func(ip, pw string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"`+pw+`"}`))
+		req.RemoteAddr = ip + ":5555"
+		a.handleLogin(rec, req)
+		return rec.Code
+	}
+
+	for i := 0; i < maxLoginFails; i++ {
+		if c := post("192.0.2.7", "wrong"); c != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: want 401, got %d", i, c)
+		}
+	}
+	if c := post("192.0.2.7", "vendorpw"); c != http.StatusTooManyRequests {
+		t.Fatalf("correct password during lockout must be 429, got %d", c)
+	}
+	if c := post("192.0.2.99", "vendorpw"); c != http.StatusOK {
+		t.Fatalf("untainted IP: want 200, got %d", c)
+	}
+}
